@@ -1,0 +1,22 @@
+{
+  "name": "railway-ticket-booking",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Railway Ticket Booking System (Bangladesh) — modular monolith: Next.js client + Express API + MongoDB. Docs are the source of truth: see docs/.",
+  "workspaces": [
+    "client",
+    "server"
+  ],
+  "scripts": {
+    "dev:server": "npm run dev --workspace server",
+    "dev:client": "npm run dev --workspace client",
+    "build": "npm run build --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "prettier": "^3.4.2"
+  }
+}

@@ -1,0 +1,1343 @@
+openapi: 3.1.0
+info:
+  title: Railway Ticket Booking API (MVP)
+  version: 0.1.0-draft
+  summary: Modular-monolith REST API for train ticket search, booking, payment and verification.
+  description: |
+    **Status: DRAFT — specification only. No implementation exists.**
+
+    Companion design documents:
+      - `docs/01-requirements.md`
+      - `docs/02-workflows-and-business-rules.md`
+      - `docs/03-architecture-and-database.md`
+      - `docs/04-api-and-ui-specification.md`
+
+    Contract rules:
+      - Base path `/api/v1`.
+      - Money is integer **poisha** (`*Minor` fields) plus `currency: "BDT"` — never floating point.
+      - Journey dates are `"YYYY-MM-DD"` (Asia/Dhaka); instants are ISO-8601 UTC.
+      - Errors use a uniform envelope `{ "error": { code, message, details, correlationId } }`.
+      - `Idempotency-Key` header is REQUIRED on `POST /bookings/hold` and `POST /payments`.
+      - **No cancellation, refund, waitlist, quota or ticket-limit endpoints exist** (exclusions X-1…X-19).
+      - Business values marked as proposals in the docs (booking window, TTL) are not fixed here.
+  license:
+    name: UNLICENSED
+servers:
+  - url: https://api.example.invalid/api/v1
+    description: Placeholder host — deployment target not yet decided (Q-1/Q-2 pending)
+
+tags:
+  - name: auth
+    description: Registration and session (mobile OTP)
+  - name: catalog
+    description: Stations, trains, runs (public read)
+  - name: search
+    description: Journey search
+  - name: booking
+    description: Seat maps, holds, passengers, checkout
+  - name: payments
+    description: Payment intents, callbacks
+  - name: ticket
+    description: Digital ticket
+  - name: verification
+    description: Staff (operator) ticket verification
+  - name: admin
+    description: Admin management — admin role only
+
+security:
+  - sessionCookie: []
+
+paths:
+  # ---------------------------------------------------------------- auth
+  /auth/otp/request:
+    post:
+      tags: [auth]
+      summary: Request an OTP for a mobile number
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mobile]
+              properties:
+                mobile:
+                  type: string
+                  pattern: "^01[3-9][0-9]{8}$"
+                  description: "BD mobile, normalized (VR-13 / A-34 — pattern is a proposal)"
+      responses:
+        "200":
+          description: OTP dispatched (generic response — no enumeration)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sent: { type: boolean, const: true }
+                  expiresInSec: { type: integer, example: 180 }
+                  resendAfterSec: { type: integer, example: 60 }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /auth/otp/verify:
+    post:
+      tags: [auth]
+      summary: Verify OTP — creates account on first use, opens session
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mobile, otp]
+              properties:
+                mobile: { type: string, pattern: "^01[3-9][0-9]{8}$" }
+                otp: { type: string, pattern: "^[0-9]{6}$" }
+      responses:
+        "200":
+          description: Session cookie set
+          headers:
+            Set-Cookie:
+              description: "session=<opaque>; HttpOnly; Secure; SameSite=Lax"
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: "#/components/schemas/User" }
+                  redirectTo: { type: string }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /auth/me:
+    get:
+      tags: [auth]
+      summary: Current session user and role
+      responses:
+        "200":
+          description: Current user
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: "#/components/schemas/User" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /auth/logout:
+    post:
+      tags: [auth]
+      summary: Invalidate the current session server-side
+      responses:
+        "204": { description: Session destroyed }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # ------------------------------------------------------------- catalog
+  /stations:
+    get:
+      tags: [catalog]
+      summary: List active stations
+      security: []
+      parameters:
+        - {
+            name: q,
+            in: query,
+            schema: { type: string },
+            description: Prefix filter on name/code,
+          }
+      responses:
+        "200":
+          description: Active stations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Station" }
+
+  /trains/{trainId}:
+    get:
+      tags: [catalog]
+      summary: Train with coach template
+      security: []
+      parameters: [{ $ref: "#/components/parameters/trainId" }]
+      responses:
+        "200":
+          description: Train
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Train" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /runs/{runId}:
+    get:
+      tags: [catalog]
+      summary: A dated train run with stop timings
+      security: []
+      parameters: [{ $ref: "#/components/parameters/runId" }]
+      responses:
+        "200":
+          description: Run
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrainRun" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # -------------------------------------------------------------- search
+  /search:
+    get:
+      tags: [search]
+      summary: Search trains by origin, destination and date
+      security: []
+      parameters:
+        - {
+            name: origin,
+            in: query,
+            required: true,
+            schema: { type: string },
+            description: Station code (VR-1),
+          }
+        - {
+            name: destination,
+            in: query,
+            required: true,
+            schema: { type: string },
+            description: Station code,
+            must differ from origin (VR-2),
+          }
+        - {
+            name: date,
+            in: query,
+            required: true,
+            schema: { type: string, format: date, example: "2026-12-20" },
+            description: ">= today (Asia/Dhaka), within booking window BR-23 (window TBD — Q-5)",
+          }
+        - {
+            name: passengers,
+            in: query,
+            schema: { type: integer, minimum: 1, default: 1 },
+          }
+      responses:
+        "200":
+          description: Matching runs — empty array means no service (not an error)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/SearchResult" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  # ------------------------------------------------------------- booking
+  /runs/{runId}/seat-map:
+    get:
+      tags: [booking]
+      summary: Seat map for a run and class (passenger role)
+      parameters:
+        - { $ref: "#/components/parameters/runId" }
+        - {
+            name: class,
+            in: query,
+            required: true,
+            schema: { type: string, example: AC_B },
+          }
+      responses:
+        "200":
+          description: Seat map — FREE/OCCUPIED only (no passenger data)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SeatMap" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /bookings/hold:
+    post:
+      tags: [booking]
+      summary: Hold seats atomically (starts TTL) — BR-30
+      parameters:
+        - { $ref: "#/components/parameters/idempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [runId, class]
+              properties:
+                runId: { type: string }
+                class: { type: string }
+                seats:
+                  type: array
+                  items: { type: string }
+                  minItems: 0
+                  description: Omit or empty => system auto-allocation (BR-38)
+      responses:
+        "201":
+          description: Hold created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Booking" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: "SEAT_TAKEN | INVALID_STATE (run suspended — EC-8) | HOLD_CONFLICT (idempotency key reused with different payload)"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /bookings:
+    get:
+      tags: [booking]
+      summary: "Bookings owned by the current passenger (admin: all, redacted)"
+      parameters:
+        - {
+            name: state,
+            in: query,
+            schema: { $ref: "#/components/schemas/BookingState" },
+          }
+        - { $ref: "#/components/parameters/page" }
+        - { $ref: "#/components/parameters/limit" }
+      responses:
+        "200":
+          description: Paged bookings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Booking" }
+                  meta: { $ref: "#/components/schemas/PageMeta" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /bookings/{bookingId}:
+    get:
+      tags: [booking]
+      summary: Booking detail (owner or admin) — others get 404 (AC-8)
+      parameters: [{ $ref: "#/components/parameters/bookingId" }]
+      responses:
+        "200":
+          description: Booking
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Booking" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /bookings/{bookingId}/hold:
+    delete:
+      tags: [booking]
+      summary: Voluntarily release a hold (booking -> ABANDONED)
+      parameters: [{ $ref: "#/components/parameters/bookingId" }]
+      responses:
+        "204": { description: Released exactly once (BR-2) }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: INVALID_STATE — booking no longer HELD }
+
+  /bookings/{bookingId}/passengers:
+    put:
+      tags: [booking]
+      summary: Set passenger details for held seats (state HELD only)
+      parameters: [{ $ref: "#/components/parameters/bookingId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [passengers]
+              properties:
+                passengers:
+                  type: array
+                  minItems: 1
+                  items: { $ref: "#/components/schemas/PassengerInput" }
+      responses:
+        "200":
+          description: Stored
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  bookingId: { type: string }
+                  passengers:
+                    type: array
+                    items: { $ref: "#/components/schemas/Passenger" }
+                  valid: { type: boolean, const: true }
+        "400":
+          description: "VR-6…VR-11 failures, incl. passenger/seat count mismatch"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: INVALID_STATE — details frozen after checkout (BR-39)
+
+  /bookings/{bookingId}/checkout:
+    post:
+      tags: [booking]
+      summary: HELD -> AWAITING_PAYMENT, returns provider redirect (BR-45)
+      parameters: [{ $ref: "#/components/parameters/bookingId" }]
+      responses:
+        "200":
+          description: Ready for payment
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CheckoutResponse" }
+        "400":
+          description: "HOLD_EXPIRED | FARE_UNAVAILABLE (VR-16) | VALIDATION_FAILED"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ------------------------------------------------------------ payments
+  /payments:
+    post:
+      tags: [payments]
+      summary: Create a payment attempt (idempotent — AC-6)
+      parameters:
+        - { $ref: "#/components/parameters/idempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [bookingId, method]
+              properties:
+                bookingId: { type: string }
+                method:
+                  {
+                    type: string,
+                    description: "Provider/method key — provider undecided (Q-1)",
+                  }
+      responses:
+        "201":
+          description: "Payment PENDING; same idempotency key returns the same body"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Payment" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: "AMOUNT_MISMATCH (BR-46) | INVALID_STATE"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  /payments/{paymentId}:
+    get:
+      tags: [payments]
+      summary: Payment state (owner or admin) — powers the status screen
+      parameters: [{ $ref: "#/components/parameters/paymentId" }]
+      responses:
+        "200":
+          description: Payment
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Payment" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /payments/{paymentId}/retry:
+    post:
+      tags: [payments]
+      summary: New attempt after FAILED while the hold is alive (BR-51)
+      parameters:
+        - { $ref: "#/components/parameters/paymentId" }
+        - { $ref: "#/components/parameters/idempotencyKey" }
+      responses:
+        "201":
+          description: New attempt created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Payment" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: INVALID_STATE — payment not FAILED, or hold expired }
+
+  /webhooks/payments/{provider}:
+    post:
+      tags: [payments]
+      summary: Provider callback — signature-verified, at-least-once, idempotent
+      security: []
+      parameters:
+        - { name: provider, in: path, required: true, schema: { type: string } }
+      description: |
+        No session auth. Requires valid provider signature (HMAC) and timestamp
+        inside the replay window (BR-10). Duplicates return 200 and are ignored (BR-9).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200":
+          description: "Received (also returned for duplicate events — no-op)"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  received: { type: boolean, const: true }
+        "401": { description: Signature or replay-window failure }
+        "409":
+          {
+            description: "AMOUNT_MISMATCH — recorded as exception (BR-46/EC-18), no state change",
+          }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  # -------------------------------------------------------------- ticket
+  /bookings/{bookingId}/ticket:
+    get:
+      tags: [ticket]
+      summary: Digital ticket (only when booking CONFIRMED)
+      parameters: [{ $ref: "#/components/parameters/bookingId" }]
+      responses:
+        "200":
+          description: Ticket
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Ticket" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: "Not found, not owned, or TICKET_NOT_ISSUED (booking not CONFIRMED)"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  # -------------------------------------------------------- verification
+  /verify:
+    post:
+      tags: [verification]
+      summary: Verify a presented ticket (operator, read-only side effects)
+      description: |
+        Fail-closed: malformed input, signature failure or server error all resolve to
+        `INVALID` in the response body (BR-66). Writes only `verificationLogs` (BR-67).
+        Minimum data exposure (FR-10.3): no payment, contact or account fields.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Exactly one of qrPayload, or pnr + passengerName
+              properties:
+                qrPayload:
+                  type: string
+                  description: Signed QR payload (BR-56)
+                pnr:
+                  type: string
+                  pattern: "^[A-Z0-9]{6,10}$"
+                passengerName:
+                  type: string
+                contextRunId:
+                  type: string
+                  description: Operator checking context if selected (Q-10 / A-30 — undecided)
+      responses:
+        "200":
+          description: Verification outcome (any outcome, including fail-closed INVALID)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VerifyResponse" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /verify/history:
+    get:
+      tags: [verification]
+      summary: The operator's own recent verification attempts
+      parameters:
+        - { $ref: "#/components/parameters/page" }
+        - { $ref: "#/components/parameters/limit" }
+      responses:
+        "200":
+          description: Own verification log
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/VerificationLogEntry" }
+                  meta: { $ref: "#/components/schemas/PageMeta" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  # --------------------------------------------------------------- admin
+  /admin/stations:
+    get:
+      tags: [admin]
+      summary: List stations (incl. inactive)
+      parameters:
+        - { $ref: "#/components/parameters/page" }
+        - { $ref: "#/components/parameters/limit" }
+      responses:
+        "200":
+          description: Paged stations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Station" }
+                  meta: { $ref: "#/components/schemas/PageMeta" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [admin]
+      summary: Create a station (audited — BR-64)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StationInput" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Station" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /admin/stations/{stationId}:
+    patch:
+      tags: [admin]
+      summary: Update a station (audited)
+      parameters: [{ $ref: "#/components/parameters/stationId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StationInput" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Station" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /admin/trains:
+    post:
+      tags: [admin]
+      summary: Create a train with coach template (audited)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TrainInput" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Train" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /admin/runs:
+    post:
+      tags: [admin]
+      summary: Publish a dated run — completeness required (BR-60 / VR-17)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [trainId, journeyDate, stops]
+              properties:
+                trainId: { type: string }
+                journeyDate: { type: string, format: date }
+                stops:
+                  type: array
+                  minItems: 2
+                  items:
+                    type: object
+                    required: [stationId, seq]
+                    properties:
+                      stationId: { type: string }
+                      seq: { type: integer, minimum: 1 }
+                      arrMin: { type: [integer, "null"] }
+                      depMin: { type: [integer, "null"] }
+      responses:
+        "201":
+          description: Run published
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrainRun" }
+        "400":
+          { description: RUN_INCOMPLETE — lists missing stations timings/seat map/fare }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /admin/runs/{runId}:
+    patch:
+      tags: [admin]
+      summary: Suspend a run or edit timings (audited)
+      parameters: [{ $ref: "#/components/parameters/runId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status: { type: string, enum: [SUSPENDED, SCHEDULED] }
+                reason: { type: string }
+                stops:
+                  type: array
+                  items: { type: object, additionalProperties: true }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrainRun" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          {
+            description: "SEATS_IN_USE — removal blocked while live allocations exist (BR-61/EC-9)",
+          }
+
+  /admin/fares:
+    post:
+      tags: [admin]
+      summary: Create a fare row (Admin-only edit — stakeholder decision)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [originCode, destCode, class, amountMinor]
+              properties:
+                trainId: { type: string, description: Optional — otherwise network fare }
+                originCode: { type: string }
+                destCode: { type: string }
+                class: { type: string }
+                amountMinor: { type: integer, minimum: 1 }
+                currency: { type: string, const: BDT }
+      responses:
+        "201":
+          description: Created (applies to new bookings only — A-37)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Fare" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /admin/bookings:
+    get:
+      tags: [admin]
+      summary: All bookings with role-based PII redaction (FR-8.7)
+      parameters:
+        - {
+            name: state,
+            in: query,
+            schema: { $ref: "#/components/schemas/BookingState" },
+          }
+        - { name: trainRunId, in: query, schema: { type: string } }
+        - {
+            name: q,
+            in: query,
+            schema: { type: string },
+            description: "PNR or passenger name fragment",
+          }
+        - { $ref: "#/components/parameters/page" }
+        - { $ref: "#/components/parameters/limit" }
+      responses:
+        "200":
+          description: Paged bookings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Booking" }
+                  meta: { $ref: "#/components/schemas/PageMeta" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /admin/exceptions:
+    get:
+      tags: [admin]
+      summary: Reconciliation exceptions (LATE_SUCCESS, AMOUNT_MISMATCH, …)
+      parameters:
+        - { name: resolved, in: query, schema: { type: boolean, default: false } }
+        - { $ref: "#/components/parameters/page" }
+      responses:
+        "200":
+          description: Exception rows
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/ExceptionRow" }
+                  meta: { $ref: "#/components/schemas/PageMeta" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /admin/audit-logs:
+    get:
+      tags: [admin]
+      summary: Append-only audit trail (NA-8)
+      parameters:
+        - { name: actorId, in: query, schema: { type: string } }
+        - { name: targetId, in: query, schema: { type: string } }
+        - { $ref: "#/components/parameters/page" }
+      responses:
+        "200":
+          description: Paged audit entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/AuditLogEntry" }
+                  meta: { $ref: "#/components/schemas/PageMeta" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /admin/users/{userId}/disable:
+    post:
+      tags: [admin]
+      summary: Disable an account and revoke its sessions (BR-65)
+      parameters: [{ $ref: "#/components/parameters/userId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 3 }
+      responses:
+        "200":
+          description: Disabled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: "#/components/schemas/User" }
+                  sessionsRevoked: { type: integer }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /admin/metrics:
+    get:
+      tags: [admin]
+      summary: Minimal operational counters (advanced analytics excluded — X-5)
+      responses:
+        "200":
+          description: Counters
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  bookingsToday: { type: integer }
+                  holdsActive: { type: integer }
+                  paymentsPending: { type: integer }
+                  exceptionsOpen: { type: integer }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: session
+      description: |
+        Better Auth database session cookie (HttpOnly, Secure, SameSite=Lax).
+        Role (passenger | admin | operator) is resolved server-side per request (NA-3).
+
+  parameters:
+    trainId: { name: trainId, in: path, required: true, schema: { type: string } }
+    runId: { name: runId, in: path, required: true, schema: { type: string } }
+    stationId: { name: stationId, in: path, required: true, schema: { type: string } }
+    bookingId: { name: bookingId, in: path, required: true, schema: { type: string } }
+    paymentId: { name: paymentId, in: path, required: true, schema: { type: string } }
+    userId: { name: userId, in: path, required: true, schema: { type: string } }
+    page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    idempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 8, maxLength: 64 }
+      description: Required for safe retries (BR-9 / AC-6)
+
+  responses:
+    ValidationFailed:
+      description: VR/Zod validation failure
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Unauthorized:
+      description: Missing/expired session (401)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Forbidden:
+      description: Authenticated but not permitted for this role/resource (403)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    NotFound:
+      description: Absent or not visible to the caller (404 — no existence leak)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    RateLimited:
+      description: Rate limited (429) — Retry-After header set
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              examples:
+                [
+                  VALIDATION_FAILED,
+                  SEAT_TAKEN,
+                  INVALID_STATE,
+                  HOLD_EXPIRED,
+                  AMOUNT_MISMATCH,
+                  FORBIDDEN_ROLE,
+                  RATE_LIMITED,
+                  INTERNAL,
+                ]
+            message: { type: string }
+            details:
+              type: array
+              items:
+                type: object
+                properties:
+                  field: { type: string }
+                  issue: { type: string }
+            correlationId: { type: string }
+
+    PageMeta:
+      type: object
+      properties:
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer }
+
+    User:
+      type: object
+      properties:
+        id: { type: string }
+        mobile: { type: string }
+        role: { type: string, enum: [passenger, admin, operator] }
+        status: { type: string, enum: [active, disabled] }
+        name: { type: [string, "null"] }
+
+    Station:
+      type: object
+      properties:
+        id: { type: string }
+        code: { type: string, example: DHC }
+        name: { type: string }
+        nameBn: { type: [string, "null"] }
+        zone: { type: string, enum: [east, west] }
+        status: { type: string, enum: [ACTIVE, INACTIVE] }
+
+    StationInput:
+      type: object
+      required: [code, name, zone]
+      properties:
+        code: { type: string, minLength: 2, maxLength: 6 }
+        name: { type: string, minLength: 2 }
+        nameBn: { type: string }
+        zone: { type: string, enum: [east, west] }
+        status: { type: string, enum: [ACTIVE, INACTIVE] }
+
+    Train:
+      type: object
+      properties:
+        id: { type: string }
+        number: { type: string }
+        name: { type: string }
+        daysOfWeek:
+          type: array
+          minItems: 7
+          maxItems: 7
+          items: { type: boolean }
+        status: { type: string, enum: [ACTIVE, INACTIVE] }
+        coaches:
+          type: array
+          items:
+            type: object
+            properties:
+              label: { type: string }
+              class: { type: string }
+              seatCount: { type: integer }
+
+    TrainInput:
+      type: object
+      required: [number, name, daysOfWeek, coaches]
+      properties:
+        number: { type: string }
+        name: { type: string }
+        daysOfWeek:
+          type: array
+          minItems: 7
+          maxItems: 7
+          items: { type: boolean }
+        coaches:
+          type: array
+          minItems: 1
+          items: { type: object, additionalProperties: true }
+        status: { type: string, enum: [ACTIVE, INACTIVE] }
+
+    TrainRun:
+      type: object
+      properties:
+        id: { type: string }
+        trainId: { type: string }
+        journeyDate: { type: string, format: date }
+        status: { type: string, enum: [SCHEDULED, SUSPENDED, COMPLETED] }
+        stops:
+          type: array
+          items:
+            type: object
+            properties:
+              stationId: { type: string }
+              seq: { type: integer }
+              arrMin:
+                {
+                  type: [integer, "null"],
+                  description: Minutes from midnight (Asia/Dhaka),
+                }
+              depMin: { type: [integer, "null"] }
+
+    SearchResult:
+      type: object
+      properties:
+        runId: { type: string }
+        train:
+          type: object
+          properties:
+            id: { type: string }
+            number: { type: string }
+            name: { type: string }
+        journeyDate: { type: string, format: date }
+        departure:
+          type: object
+          properties:
+            stationCode: { type: string }
+            time: { type: string, example: "16:30" }
+        arrival:
+          type: object
+          properties:
+            stationCode: { type: string }
+            time: { type: string, example: "22:50" }
+            timeNextDay: { type: boolean }
+        durationMin: { type: integer }
+        status: { $ref: "#/components/schemas/AvailabilityStatus" }
+        classes:
+          type: array
+          items:
+            type: object
+            properties:
+              class: { type: string }
+              fareMinor: { type: integer, description: Server-computed (BR-14) }
+              currency: { type: string, const: BDT }
+              availability: { $ref: "#/components/schemas/AvailabilityStatus" }
+              freeSeats: { type: integer, description: Authoritative count (BR-25) }
+
+    AvailabilityStatus:
+      type: string
+      enum: [AVAILABLE, FULL, NOT_OPERATING, CANCELLED_RUN]
+      description: Closed vocabulary (BR-24)
+
+    SeatMap:
+      type: object
+      properties:
+        runId: { type: string }
+        class: { type: string }
+        holdTtlSec:
+          { type: integer, description: Advisory only — server clock governs (BR-35) }
+        coaches:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              label: { type: string }
+              seats:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    label: { type: string, example: "12A" }
+                    status: { type: string, enum: [FREE, OCCUPIED] }
+
+    BookingState:
+      type: string
+      enum: [HELD, AWAITING_PAYMENT, CONFIRMED, PAYMENT_FAILED, EXPIRED, ABANDONED]
+      description: Terminal in MVP except HELD/AWAITING_PAYMENT (§02/§2)
+
+    Booking:
+      type: object
+      properties:
+        id: { type: string }
+        pnr: { type: [string, "null"], description: Assigned only at CONFIRMED (sparse) }
+        userId: { type: string }
+        runId: { type: string }
+        journeyDate: { type: string, format: date }
+        state: { $ref: "#/components/schemas/BookingState" }
+        class: { type: string }
+        seats:
+          type: array
+          items: { type: string }
+        fareTotalMinor: { type: integer }
+        currency: { type: string, const: BDT }
+        holdExpiresAt: { type: [string, "null"], format: date-time }
+        passengers:
+          type: array
+          items: { $ref: "#/components/schemas/Passenger" }
+        createdAt: { type: string, format: date-time }
+
+    PassengerInput:
+      type: object
+      required: [seatLabel, fullName, dobOrAge, gender]
+      properties:
+        seatLabel: { type: string }
+        fullName: { type: string, minLength: 2, maxLength: 100, description: VR-6 }
+        dobOrAge:
+          description: 'VR-7 — one of dob "YYYY-MM-DD" or age integer 0..120'
+          oneOf:
+            - type: object
+              required: [dob]
+              properties: { dob: { type: string, format: date } }
+            - type: object
+              required: [age]
+              properties: { age: { type: integer, minimum: 0, maximum: 120 } }
+        gender:
+          {
+            type: string,
+            enum: [MALE, FEMALE, OTHER],
+            description: "A-38 — enum proposed",
+          }
+        mobile: { type: [string, "null"], pattern: "^01[3-9][0-9]{8}$" }
+        nid: { type: [string, "null"], description: Optional, format-checked only (A-22) }
+
+    Passenger:
+      type: object
+      properties:
+        seatLabel: { type: string }
+        fullName: { type: string }
+        age: { type: [integer, "null"] }
+        dob: { type: [string, "null"], format: date }
+        gender: { type: string, enum: [MALE, FEMALE, OTHER] }
+        mobile: { type: [string, "null"] }
+        nid: { type: [string, "null"] }
+
+    CheckoutResponse:
+      type: object
+      properties:
+        bookingId: { type: string }
+        state: { type: string, const: AWAITING_PAYMENT }
+        payment:
+          type: object
+          properties:
+            id: { type: string }
+            amountMinor: { type: integer }
+            currency: { type: string, const: BDT }
+            redirectUrl: { type: string, format: uri }
+
+    PaymentState:
+      type: string
+      enum: [INITIATED, PENDING, SUCCEEDED, FAILED, EXPIRED]
+      description: Append-only history; no REFUNDED state exists (BR-15)
+
+    Payment:
+      type: object
+      properties:
+        id: { type: string }
+        bookingId: { type: string }
+        attemptNo: { type: integer }
+        amountMinor: { type: integer }
+        currency: { type: string, const: BDT }
+        provider: { type: string }
+        state: { $ref: "#/components/schemas/PaymentState" }
+        redirectUrl: { type: [string, "null"], format: uri }
+        history:
+          type: array
+          items:
+            type: object
+            properties:
+              state: { $ref: "#/components/schemas/PaymentState" }
+              at: { type: string, format: date-time }
+
+    Ticket:
+      type: object
+      properties:
+        pnr: { type: string }
+        train:
+          type: object
+          properties:
+            id: { type: string }
+            number: { type: string }
+            name: { type: string }
+        journeyDate: { type: string, format: date }
+        origin: { type: string, description: Station code }
+        destination: { type: string }
+        depTime: { type: string, example: "16:30" }
+        arrTime: { type: string, example: "22:50" }
+        class: { type: string }
+        coach: { type: string }
+        seat: { type: string }
+        passengers:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+        farePaidMinor: { type: integer }
+        currency: { type: string, const: BDT }
+        issuedAt: { type: string, format: date-time }
+        qr:
+          type: object
+          properties:
+            payload: { type: string, description: Signed, versioned, no secrets (BR-56) }
+            version: { type: integer }
+
+    VerifyRequest:
+      type: object
+      description: Exactly one of `qrPayload`, or `pnr` (+ optional `passengerName` for match)
+      properties:
+        qrPayload: { type: string }
+        pnr: { type: string }
+        passengerName: { type: string }
+        contextRunId: { type: string }
+
+    VerifyOutcome:
+      type: string
+      enum: [VALID, INVALID, NOT_FOUND, NOT_APPLICABLE]
+      description: Closed vocabulary; server errors also map to INVALID (fail-closed — BR-66)
+
+    VerifyResponse:
+      type: object
+      properties:
+        outcome: { $ref: "#/components/schemas/VerifyOutcome" }
+        checkedAt: { type: string, format: date-time }
+        ticket:
+          type: [object, "null"]
+          description: Present only for VALID — minimal fields (FR-10.3)
+          properties:
+            pnr: { type: string }
+            trainNumber: { type: string }
+            trainName: { type: string }
+            journeyDate: { type: string, format: date }
+            origin: { type: string }
+            destination: { type: string }
+            class: { type: string }
+            coach: { type: string }
+            seat: { type: string }
+            depTime: { type: string }
+            arrTime: { type: string }
+            passengers:
+              type: array
+              items:
+                type: object
+                properties:
+                  name: { type: string }
+
+    VerificationLogEntry:
+      type: object
+      properties:
+        pnr: { type: string }
+        outcome: { $ref: "#/components/schemas/VerifyOutcome" }
+        contextRunId: { type: [string, "null"] }
+        at: { type: string, format: date-time }
+
+    Fare:
+      type: object
+      properties:
+        id: { type: string }
+        trainId: { type: [string, "null"] }
+        originCode: { type: string }
+        destCode: { type: string }
+        class: { type: string }
+        amountMinor: { type: integer, minimum: 1 }
+        currency: { type: string, const: BDT }
+
+    ExceptionRow:
+      type: object
+      properties:
+        id: { type: string }
+        type:
+          {
+            type: string,
+            enum: [LATE_SUCCESS, AMOUNT_MISMATCH, CONFIRMED_WITHOUT_PAYMENT],
+          }
+        bookingId: { type: [string, "null"] }
+        paymentId: { type: [string, "null"] }
+        detail: { type: string }
+        createdAt: { type: string, format: date-time }
+        resolvedAt: { type: [string, "null"], format: date-time }
+        note:
+          {
+            type: [string, "null"],
+            description: Annotation only — never a state change (BR-5),
+          }
+
+    AuditLogEntry:
+      type: object
+      properties:
+        id: { type: string }
+        actorId: { type: string }
+        actorRole: { type: string, enum: [admin, operator] }
+        action: { type: string }
+        targetType: { type: string }
+        targetId: { type: string }
+        before: { type: [object, "null"] }
+        after: { type: [object, "null"] }
+        at: { type: string, format: date-time }
