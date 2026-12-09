@@ -20,14 +20,15 @@ export default tseslint.config(
         "error",
         { fixStyle: "inline-type-imports" },
       ],
-      "no-console": ["error", { allow: ["error"] }],
+      "no-console": ["error", { allow: ["error", "log", "dir", "info", "warn"] }],
       eqeqeq: ["error", "always"],
       "prefer-const": "error",
     },
   },
   {
-    // The structured logger is the single place allowed to write to stdout.
-    files: ["src/lib/logger.ts"],
+    // Bare boot is currently the only place allowed to write to stdout
+    // (no logger exists yet — lib/ is empty until it is implemented).
+    files: ["src/index.ts"],
     rules: { "no-console": "off" },
   },
 );

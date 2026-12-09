@@ -2,10 +2,11 @@
 
 Production-minded MVP for searching, booking and verifying train tickets.
 
-> **Status: initialization complete — no business features yet.**
-> The approved documents in [`docs/`](docs/) are the source of truth. This
-> repository intentionally contains **no booking, payment, ticket or
-> verification logic** until their stages are approved (see
+> **Status: the server is a deliberate bare boot (2026-12-08).** All prebuilt
+> server code was removed at the stakeholder's instruction — only the layered
+> structure remains, and the server code will be **written manually**. No
+> business features exist. The approved documents in [`docs/`](docs/) are the
+> source of truth (see
 > [Scope](#scope-what-is-intentionally-not-implemented)).
 
 ---
@@ -30,9 +31,9 @@ Production-minded MVP for searching, booking and verifying train tickets.
 | Layer | Technology |
 | --- | --- |
 | Frontend | Next.js (App Router) + React + TypeScript, Tailwind CSS v4, shadcn/ui |
-| Backend | Express 5 + TypeScript (ESM), centralized error handling |
+| Backend | Express 5 + TypeScript (ESM) — bare boot only; module skeleton in `Route → Controller → Service → Model` order |
 | Data | MongoDB **Atlas** (native `mongodb` driver — no ODM) + Zod |
-| Validation | Zod (environment config today; HTTP boundary per `docs/04`) |
+| Validation | Zod — approved for env config and the HTTP boundary (`docs/03`, `docs/04`); **not yet wired** |
 | Tooling | ESLint (flat config) + Prettier, `tsx` for dev, `tsc` for build |
 
 Architecture: **modular monolith** — two processes (client, server), one
@@ -46,25 +47,34 @@ railway-ticket-booking/
 ├── docs/                  # Approved-source documents (read before coding)
 ├── client/                # Next.js app (frontend)
 │   └── src/app, src/components/ui, src/lib
-├── server/                # Express API (modular monolith)
-│   └── src/config, src/lib, src/middleware, src/modules, src/shared
+├── server/                # Express API — BARE BOOT + empty layered structure
+│   └── src/
+│       ├── index.ts                 # the only code: starts an empty Express app on :4000
+│       ├── config/ lib/ middleware/ shared/   # empty (.gitkeep) — awaiting your code
+│       └── modules/health/          # reference example of the module pattern:
+│           ├── health.routes.ts     #   Route → Controller → Service → Model
+│           ├── health.controller.ts #   (comment headers only, no logic)
+│           ├── health.service.ts
+│           └── health.model.ts
 ├── package.json           # npm workspaces + root scripts
 ├── .env.example           # All environment variables (template)
 ├── .prettierrc / .prettierignore
 └── README.md
 ```
 
-Module rule (`docs/03` §2.2): business modules live under
-`server/src/modules/<module>/` and own their collections; nothing outside a
-module touches that module's collections (accessed through `getDb()`).
+Module rule (`docs/03` §2.1–§2.2): each module lives under
+`server/src/modules/<module>/` as four flat files —
+`<module>.routes.ts` → `<module>.controller.ts` → `<module>.service.ts` →
+`<module>.model.ts` — and owns its collections; nothing outside a module
+touches that module's data. `health` is the reference example (comments only,
+zero logic); copy its shape for the next module.
 
 ## Prerequisites
 
 - **Node.js ≥ 20** (verified on Node 24) and npm 11+
 - **MongoDB Atlas** — the only supported backend (stakeholder decision,
-  2026-12-08). A connection string in `MONGODB_URI` is **required**; the API
-  refuses to start without it. Even with an unreachable Atlas URI the API
-  starts and `/health` reports `503` (see [Health check](#health-check)).
+  2026-12-08). Not connected to anything yet: no config/db code exists until
+  you write it. The bare boot starts with or without `MONGODB_URI`.
 
 ## Getting started
 
@@ -72,13 +82,13 @@ module touches that module's collections (accessed through `getDb()`).
 # 1. Install workspace dependencies (from the repository root)
 npm install
 
-# 2. Create your environment file and set your Atlas URI (REQUIRED)
+# 2. Create your environment file (template only — nothing loads it yet)
 Copy-Item .env.example server\.env
-#    then edit server\.env and replace MONGODB_URI with your Atlas connection
-#    string — the API exits with a config error if it is missing.
+#    set MONGODB_URI to your Atlas connection string for when you write the
+#    config/data layers; the bare boot ignores it today.
 #    optionally: Copy-Item .env.example client\.env.local   (NEXT_PUBLIC_* vars)
 
-# 3. Terminal A — API on :4000
+# 3. Terminal A — API on :4000 (bare boot: no routes, no env loading)
 npm run dev:server
 
 # 4. Terminal B — Web app on :3000
@@ -98,22 +108,25 @@ npm run dev:client
 
 ## Environment configuration
 
-All variables are documented in [`.env.example`](.env.example) and validated
-at boot by `server/src/config/env.ts` (Zod, fail-fast, **key names only** in
-error output — values are never echoed).
+All variables are documented in [`.env.example`](.env.example).
 
-- Load order: repository-root `.env` → `server/.env` (later does not override).
-- `MONGODB_URI` is **required** (Atlas `mongodb+srv://` or `mongodb://` URI) —
-  there is no localhost default; a missing/invalid value aborts boot with a
-  message naming only the key, never the value.
-- Connection strings are redacted (userinfo + query string stripped) before
-  any logging.
+> **Status:** no code loads or validates these values right now — `config/`
+> is empty (the previous Zod validator was removed in the restructure). The
+> template is the contract your `config/env.ts` should implement:
+> `MONGODB_URI` required (Atlas only), fail-fast, key names only in errors.
+
+- Planned load order: repository-root `.env` → `server/.env` (later does not
+  override).
 - Files `.env`, `.env.local`, `server/.env`, `client/.env.local` are
   **git-ignored**; only `.env.example` is committed.
 - Payment gateway, SMS/OTP and auth secrets are **absent on purpose** — those
   decisions are still open (`docs/01-requirements.md` §9 Q-1, Q-2).
 
 ## Health check
+
+**Status: NOT implemented.** The endpoint was removed in the 2026-12-08
+restructure; only its module structure remains
+(`server/src/modules/health/`). This is the contract to reimplement:
 
 ```http
 GET /api/v1/health
@@ -124,34 +137,30 @@ GET /api/v1/health
 | Process up, MongoDB connected | `200 {"status":"ok","checks":{"database":{"status":"connected"}}…}` |
 | Process up, MongoDB unreachable | `503 {"status":"degraded", …, "checks.database.error": "<reason>"}` |
 
-Every response carries an `X-Correlation-Id` header, echoed as `correlationId`
-in error envelopes. Security headers (helmet), a CORS allow-list and JSON
-body size limits are applied globally.
-
 ## Verification status (honest)
 
-Initialized 2026-12-07; **re-run 2026-12-08 after the native-driver change
-(Amendment A)** in this environment:
+**Current — after the 2026-12-08 restructure (bare boot), in this
+environment:**
 
 | Check | Result |
 | --- | --- |
-| `npm install` (root workspace) | ✅ success; `mongoose` fully removed (0 refs in lockfile), `mongodb@7.10.0` installed (`npm ls` clean) |
-| `npm run lint` (client + server) | ✅ success, no findings (2026-12-08) |
-| `npm run typecheck` (server, `strict`, `noUncheckedIndexedAccess`) | ✅ success (2026-12-08) |
-| `npm run format:check` | ✅ all files formatted (2026-12-08) |
-| `npm run build` (client + server) | ✅ success — Next.js 16.5.1 compiled, `tsc` emitted (2026-12-08) |
-| Boot **without** `MONGODB_URI` | ✅ fail-fast: process exits `1` with `[config] Invalid environment configuration -> MONGODB_URI: Required` — key name only, no values (2026-12-08) |
-| Boot with placeholder Atlas URI (built output, `node dist/index.js`) | ✅ listening on :4000 (2026-12-08) |
-| `GET /api/v1/health` with unreachable Atlas URI | ✅ **503 `degraded`**, `"error":"querySrv ECONNREFUSED _mongodb._tcp.railway-verify.invalid.mongodb.net"` (2026-12-08) |
-| Connection-string redaction in logs | ✅ logged URI had userinfo and query string stripped: `mongodb+srv://railway-verify.invalid.mongodb.net/railway_booking` (2026-12-08) |
-| `GET /` (API root) | ✅ `200 {"name":"railway-ticket-booking-api",…}` (2026-12-08) |
-| `GET /health` (root) | ✅ verified **404** with the standard envelope — the previously documented "alias" claim was false and has been removed from README and the health route (2026-12-08) |
-| Unknown route (`POST /nope`) | ✅ uniform error envelope `{"error":{code,message,correlationId}}` (2026-12-07) |
-| Security headers present | ✅ helmet headers + `X-Correlation-Id` observed (2026-12-07) |
-| Web app starts (`npm run dev:client`) | ✅ listening on :3000, `GET /` returned **HTTP 200** (2026-12-07; default template page — no product UI yet) |
-| Graceful shutdown path (`SIGINT` → `disconnectDatabase()`) | ⚠️ **not runtime-verified** — the harness kills processes without delivering signals; code compiles and typechecks only |
-| MongoDB **connected (200)** health path | ❌ **not verified** — needs a real Atlas URI; no local `mongod`/Docker exists here (and Atlas is now the only supported backend) |
-| OpenAPI file still valid YAML after formatting | ✅ parsed successfully |
+| `npm run lint` (client + server) | ✅ success, no findings |
+| `npm run typecheck` (server, `strict`, `noUncheckedIndexedAccess`) | ✅ success |
+| `npm run format:check` | ✅ all files formatted |
+| `npm run build` (client + server) | ✅ success — Next.js 16.5.1 compiled, `tsc` emitted from the bare boot |
+| Bare boot starts (`node dist/index.js`) | ✅ logs `[server] listening on http://localhost:4000 (bare boot, no routes)` — with **no `.env` present** (config loading no longer exists) |
+| `GET /` | ✅ **404** `Cannot GET /` — expected: zero routes |
+| `GET /api/v1/health` | ✅ **404** — expected: endpoint removed, not yet rewritten |
+| Verification cleanup | ✅ port 4000 free, no `.env` files left behind |
+| Web app starts (`npm run dev:client`) | ✅ `GET /` → **HTTP 200** (2026-12-07; client untouched by the restructure) |
+| OpenAPI file still valid YAML | ✅ parsed successfully |
+
+**Superseded (pre-restructure) verifications** — these described code that
+**no longer exists** (removed on your instruction to keep structure only) and
+must be re-established when the code is rewritten: Zod fail-fast on missing
+`MONGODB_URI`, health `503 degraded` with redacted-URI logging, uniform error
+envelope, helmet headers, `GET /` → `200`. They are history, not current
+claims.
 
 No feature, test or integration is claimed to work beyond the rows above.
 
@@ -164,8 +173,12 @@ Per the approved exclusions (`docs/01-requirements.md` §6.2 X-1…X-19):
 - admin catalog management, audit log, notifications, analytics
 - authentication flows (Better Auth integration comes with the auth stage)
 
-This stage delivered only: project scaffolding, environment configuration,
-centralized error handling and a health endpoint.
+The project currently delivers: workspace scaffolding + tooling, a Next.js
+client shell, and a **bare-boot server with an empty layered structure**
+(`Route → Controller → Service → Model`). The previously added environment
+validation, database connection, logger, centralized error handling and
+health endpoint were **removed in the 2026-12-08 restructure** and are meant
+to be rewritten manually.
 
 ## Documentation
 

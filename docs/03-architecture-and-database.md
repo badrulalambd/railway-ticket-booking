@@ -12,7 +12,7 @@
 
 > **Approval rule:** every proposed dependency, index and structural decision below is marked. Dependencies listed in §9 were **proposals** at the time of writing; the initialization stage (2026-12-07) subsequently installed the core stack — see §9 for the install status of each item.
 
-> **Implementation status:** `client/` and `server/` now exist with scaffolding, centralized error handling and a health endpoint only. **No business module has been implemented** — the collections, indexes and flows below are design, not yet code.
+> **Implementation status (amended 2026-12-08, restructure):** the server source was reduced to a **bare boot** (`src/index.ts` — starts an empty Express app, no env loading, no routes) plus an **empty layered skeleton** (`modules/health/health.{routes,controller,service,model}.ts` as the reference example of the Route → Controller → Service → Model pattern, comment headers only). All previously written code (Zod env validation, `lib/db.ts`, logger, error-handling middleware, health endpoint) was **removed at the stakeholder's instruction and will be written manually**. **No business module has been implemented** — the collections, indexes and flows below remain design, not code.
 
 ---
 
@@ -474,5 +474,6 @@ still needs explicit approval before anything is installed.
 - Stack choices: Next.js + TypeScript, Express + TypeScript, MongoDB (native driver), Better Auth *(pending auth stage)*, Zod, REST. Microservices and unrequested abstractions rejected in §1.1.
 - Two Mermaid diagrams included as requested: architecture flow (§1.2) and ER/relationship (§3.2), plus a booking/payment sequence diagram (§6).
 - **Original stage: no code, no installed dependency, no schema created.** Initialization stage (2026-12-07) later installed the ✅ items in §9 and added scaffolding + health endpoint only — no business module, no collection, no index exists yet.
+- **Restructure (2026-12-08, stakeholder instruction):** all prebuilt server code was removed; the server is now a bare boot plus an empty module-first layered skeleton (`routes → controller → service → model`, flat files per module, `health` as the reference example) to be implemented manually. The code artifacts named in the Amendment A bullet above (`lib/db.ts`, error middleware, health route, env validator) **no longer exist**; dependency choices (`mongodb` over `mongoose`, Atlas-only `MONGODB_URI`) and all doc amendments remain in force. Current verification is recorded in `README.md`.
 - Design decisions trace to approved-stage requirements (FR/NA/AC) and rules (BR/VR/EC); where a rule's value is undecided, it is linked to its open question (Q-1…Q-13) rather than filled in.
 - Nothing in the *design* (collections, indexes, flows) has been executed or tested; no claim of working functionality is made. What *was* executed is recorded in `README.md` (Verification status).
