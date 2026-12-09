@@ -26,9 +26,9 @@ export default tseslint.config(
     },
   },
   {
-    // Bare boot is currently the only place allowed to write to stdout
-    // (no logger exists yet — lib/ is empty until it is implemented).
-    files: ["src/index.ts"],
+    // Bare boot and CLI scripts are the only places allowed to write to
+    // stdout (no logger exists yet — lib/ is empty until it is implemented).
+    files: ["src/index.ts", "src/scripts/**"],
     rules: { "no-console": "off" },
   },
 );

@@ -1,6 +1,5 @@
 import { db } from "../../config/db.js";
 
-
 export interface IPayment {
   _id: string;
   bookingId: string;

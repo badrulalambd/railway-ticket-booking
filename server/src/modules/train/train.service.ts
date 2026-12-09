@@ -1,13 +1,12 @@
-import { trainCollection, type ITrain } from "./train.model.ts";
-
+import { trainCollection, type ITrain } from "./train.model.js";
 
 const loadAllTrains = async (): Promise<ITrain[]> => {
-    const cursor = trainCollection.find({});
-    return cursor.toArray();
-}
+  const cursor = trainCollection.find({});
+  return cursor.toArray();
+};
 
-export default { 
-  loadAllTrains
+export default {
+  loadAllTrains,
 };
 
 //  const fakeTrains: ITrain[] = [

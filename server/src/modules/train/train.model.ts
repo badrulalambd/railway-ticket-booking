@@ -1,6 +1,5 @@
 import { db } from "../../config/db.js";
 
-
 export interface ICoach {
   name: string;
   type: string;
