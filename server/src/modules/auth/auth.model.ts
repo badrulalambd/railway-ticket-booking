@@ -63,3 +63,24 @@ export async function setUserRole(userId: string, role: Role): Promise<boolean> 
 export async function countAdmins(): Promise<number> {
   return await users().countDocuments({ role: "admin" });
 }
+
+/**
+ * Look up a single user by id (admin role changes).
+ * An unparseable id is treated as "not found" — never as a crash.
+ */
+export async function findUserById(userId: string): Promise<UserDoc | null> {
+  if (!ObjectId.isValid(userId)) {
+    return null;
+  }
+  return await users().findOne({ _id: new ObjectId(userId) });
+}
+
+/**
+ * All user accounts for the admin dashboard (docs/04 §2.9 `GET /admin/users`).
+ * Newest first; capped so the MVP table can never stream the whole
+ * collection. Passwords live in `account`, never here — this projection
+ * simply omits fields we do not want to expose.
+ */
+export async function listUsers(limit = 200): Promise<UserDoc[]> {
+  return await users().find({}).sort({ createdAt: -1 }).limit(limit).toArray();
+}

@@ -1,7 +1,13 @@
 import type { IncomingHttpHeaders } from "node:http";
 import { fromNodeHeaders } from "better-auth/node";
-import { auth, type Role } from "../../config/auth.js";
-import { countAdmins, findUserByEmail, setUserRole } from "./auth.model.js";
+import { auth, ROLE_VALUES, type Role } from "../../config/auth.js";
+import {
+  countAdmins,
+  findUserByEmail,
+  findUserById,
+  listUsers,
+  setUserRole,
+} from "./auth.model.js";
 
 /**
  * LAYER: SERVICE — auth business rules. No HTTP/response objects here
@@ -13,6 +19,9 @@ import { countAdmins, findUserByEmail, setUserRole } from "./auth.model.js";
  *   (stakeholder decision 2026-12-09: CLI only). Sign-up happens through
  *   Better Auth (hashed password), then the role is promoted via the
  *   server-owned model write — never via a client-writable field.
+ * - listAllUsers / changeUserRole: admin-dashboard user management
+ *   (docs/04 §2.9), called only from the admin module's routes, which
+ *   sit behind requireAuth + requireRole("admin").
  */
 
 /** Result union: services never touch Express. */
@@ -150,8 +159,106 @@ const adminCount = async (): Promise<number> => {
   return await countAdmins();
 };
 
+/** User row as the admin dashboard sees it (never includes credentials). */
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  name: string;
+  role: Role;
+  emailVerified: boolean;
+  createdAt: Date | null;
+}
+
+const toSummary = (doc: {
+  _id: { toString(): string };
+  email: string;
+  name: string;
+  role?: Role;
+  emailVerified?: boolean;
+  createdAt?: Date;
+}): AdminUserSummary => ({
+  id: doc._id.toString(),
+  email: doc.email,
+  name: doc.name,
+  role: doc.role ?? "passenger",
+  emailVerified: doc.emailVerified ?? false,
+  createdAt: doc.createdAt ?? null,
+});
+
+/**
+ * Every account, newest first (admin dashboard — docs/04 §2.9).
+ * Authorization is NOT done here: the route sits behind
+ * requireAuth + requireRole("admin"); this function only reads.
+ */
+const listAllUsers = async (): Promise<ServiceResult<AdminUserSummary[]>> => {
+  const docs = await listUsers();
+  return { ok: true, data: docs.map(toSummary) };
+};
+
+/**
+ * Change another user's role (admin dashboard — docs/04 §2.9).
+ *
+ * Rules:
+ *  - The role must be one of the three approved values (docs/01 §2).
+ *  - The target must exist (404), otherwise a typo'd id would look like
+ *    a successful write.
+ *  - The LAST admin can never be demoted: an empty admin table would
+ *    lock everyone out of administration with no HTTP surface to fix it
+ *    (bootstrap is CLI-only by decision 2026-12-09).
+ *  - The write goes through setUserRole — the single server-owned role
+ *    write in the codebase (AM-1). Clients still cannot set `role`
+ *    themselves: Better Auth has `input: false` on that field.
+ */
+const changeUserRole = async (
+  targetId: string,
+  nextRole: string,
+): Promise<ServiceResult<AdminUserSummary>> => {
+  if (!ROLE_VALUES.includes(nextRole as Role)) {
+    return {
+      ok: false,
+      code: "INVALID_ROLE",
+      message: `Role must be one of: ${ROLE_VALUES.join(", ")}`,
+    };
+  }
+  const role = nextRole as Role;
+
+  const target = await findUserById(targetId);
+  if (!target) {
+    return { ok: false, code: "USER_NOT_FOUND", message: "No user with that id" };
+  }
+
+  // Idempotent: no write (and no last-admin check) when nothing changes.
+  if ((target.role ?? "passenger") === role) {
+    return { ok: true, data: toSummary(target) };
+  }
+
+  if (target.role === "admin" && role !== "admin") {
+    const admins = await countAdmins();
+    if (admins <= 1) {
+      return {
+        ok: false,
+        code: "LAST_ADMIN",
+        message: "The last administrator cannot be demoted",
+      };
+    }
+  }
+
+  const written = await setUserRole(targetId, role);
+  if (!written) {
+    return {
+      ok: false,
+      code: "ROLE_WRITE_FAILED",
+      message: "The role could not be written",
+    };
+  }
+
+  return { ok: true, data: { ...toSummary(target), role } };
+};
+
 export default {
   getSessionUser,
   createAdminUser,
   adminCount,
+  listAllUsers,
+  changeUserRole,
 };
